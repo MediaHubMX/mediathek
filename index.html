@@ -5,6 +5,9 @@
 <title>Mediathek</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Die ARD Mediathek ohne Schnickschnack. Eine HTML-Datei, gebaut auf der mHub Browser API und dem ard-mediathek-Addon.">
+<!-- Declared in the HTML so a host knows before any script runs: an mhub
+     page, fully operable with a D-pad (the d-pad block below). -->
+<meta name="mhub" content="app dpad">
 <script src="https://mhub.mx/mhub.js"></script>
 <style>
   :root {
@@ -24,6 +27,11 @@
   button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; transition: transform 160ms var(--ease-out); }
   button:active { transform: scale(0.97); }
   button:focus-visible, .card:focus-visible, .episode:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  body.tv button:focus, body.tv input:focus { outline: 3px solid var(--accent); outline-offset: 2px; }
+  /* Focus scrolling (D-pad) must not park anything under the sticky header. */
+  button, input { scroll-margin: 100px 16px 16px; }
+  body.tv button { scroll-margin-top: 150px; }
+  #player { outline: none; }
 
   header {
     display: flex; align-items: center; gap: 16px; padding: 16px 24px;
@@ -85,8 +93,7 @@
   .more { display: block; margin: 20px auto; padding: 10px 24px; border-radius: 999px; background: var(--card); border: 1px solid var(--line); }
   .hint { color: var(--dim); margin: 24px 0; }
 
-  /* Einblenden mit Opacity, Ausblenden sofort: Schließen ist die Antwort auf
-     eine Taste, da darf nichts nachlaufen. */
+  /* Fade in, hide at once: closing answers a key press, nothing may lag. */
   #player { position: fixed; inset: 0; background: #000; z-index: 10; opacity: 0; visibility: hidden; }
   #player.open { opacity: 1; visibility: visible; transition: opacity 200ms var(--ease-out); }
   #player video { width: 100%; height: 100%; }
@@ -121,7 +128,7 @@
 </header>
 <main id="main"></main>
 <footer>Inhalte der ARD Mediathek über das <a href="https://www.mhub.mx/ard-mediathek/mhub-addon.json">ard-mediathek-Addon</a>. <a href="https://mhub.mx">Gebaut auf der mHub Browser API.</a></footer>
-<div id="player">
+<div id="player" tabindex="-1">
   <video controls playsinline></video>
   <div class="bar">
     <button class="close" type="button" aria-label="Schließen">‹</button>
@@ -137,10 +144,10 @@
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-  // Der Bootscript liefert mhub.ready: true in einer mHub-App, false im
-  // normalen Browser. Das Addon und das ARD-CDN antworten mit CORS-Headern,
-  // deshalb funktioniert die Seite in beiden Fällen gleich; in der App laufen
-  // Anfragen und Streams zusätzlich über den Host.
+  // The boot script resolves mhub.ready to true inside an mHub app, false in
+  // a plain browser. The addon and the ARD CDN send CORS headers, so the page
+  // works the same either way; in the app requests and streams go through
+  // the host.
   const hosted = window.mhub && window.mhub.ready ? await window.mhub.ready : false;
   const device = (hosted && window.mhub.device) || {};
   const caps = (hosted && window.mhub.capabilities) || [];
@@ -148,7 +155,7 @@
   if (hosted) window.mhub.setLinks([{ id: "mediathek", name: "Mediathek", url: "./" }]);
 
   const get = async (path) => {
-    const res = await (hosted ? window.mhub.fetch(ADDON + path) : fetch(ADDON + path));
+    const res = await window.mhub.fetch(ADDON + path);
     if (!res.ok) throw new Error("addon " + res.status);
     return res.json();
   };
@@ -158,16 +165,16 @@
   const item = (type, id) => get("/item/" + type + "/" + seg("ard:" + id) + ".json");
   const subtitles = (id) => get("/subtitle/video/" + seg("ard:" + id) + ".json").then((r) => r.subtitles || [], () => []);
 
-  // Wiedergabestände folgen der Site (mhub.storage), im Browser localStorage.
+  // Playback positions follow the site (mhub.storage); a plain browser keeps them in localStorage.
   const store = {
     get: (k) => hosted ? window.mhub.storage.get(k) : Promise.resolve(localStorage.getItem(k)),
     set: (k, v) => hosted ? window.mhub.storage.set(k, v) : Promise.resolve(localStorage.setItem(k, v)),
   };
 
   // ---------------------------------------------------------- navigation --
-  // Ein Stapel von Ansichten. Die Tiefe wird dem Host gemeldet, damit seine
-  // Zurück-Taste hier landet (mhubback) und nicht die Site verlässt. Im
-  // normalen Browser trägt stattdessen die History jede Ebene.
+  // A stack of views. Its depth is reported to the host so the back key
+  // lands here (mhubback) instead of leaving the site; a plain browser keeps
+  // one history entry per level instead.
   const stack = [];
   const claim = () => {
     document.body.classList.toggle("deep", stack.length > 1);
@@ -200,12 +207,51 @@
     show(stack[stack.length - 1]);
   });
   $("back").addEventListener("click", () => hosted ? pop() : history.back());
+
+  // -------------------------------------------------------------- d-pad --
+  // Arrow keys move the focus geometrically: of the visible buttons the
+  // nearest in the key's direction wins; offset across the direction counts
+  // triple, so the row beats the diagonal. Enter activates natively.
+  const focusables = () => [...document.querySelectorAll("button, input")].filter((el) =>
+    !el.disabled && el.offsetParent !== null && !!el.closest("#player") === !!player.open);
+  const focusTo = (el) => {
+    el.focus();
+    el.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+  const move = (key) => {
+    const list = focusables();
+    if (!list.length) return;
+    const cur = document.activeElement;
+    if (list.indexOf(cur) < 0) return focusTo(list[0]);
+    const r = cur.getBoundingClientRect();
+    const horiz = key === "ArrowLeft" || key === "ArrowRight";
+    let best = null, bestScore = Infinity;
+    for (const el of list) {
+      if (el === cur) continue;
+      const b = el.getBoundingClientRect();
+      const dx = b.left + b.width / 2 - (r.left + r.width / 2);
+      const dy = b.top + b.height / 2 - (r.top + r.height / 2);
+      const fwd = key === "ArrowLeft" ? -dx : key === "ArrowRight" ? dx : key === "ArrowUp" ? -dy : dy;
+      if (fwd < 1) continue;
+      const score = fwd + Math.abs(horiz ? dy : dx) * 3;
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (best) focusTo(best);
+  };
   addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if (player.open) closePlayer(); else if (hosted) pop(); else history.back();
+    if (e.key === "Escape") {
+      if (player.open) closePlayer(); else if (hosted) pop(); else history.back();
+      return;
+    }
+    if (player.open) return playerKeys(e);
+    if (!/^Arrow/.test(e.key)) return;
+    // In the search field left/right belong to the cursor; up/down leave it.
+    if (e.target.tagName === "INPUT" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return;
+    e.preventDefault();
+    move(e.key);
   });
 
-  // -------------------------------------------------------------- suche --
+  // ------------------------------------------------------------- search --
   const openSearch = (q) => {
     q = q.trim();
     if (!q) return;
@@ -215,7 +261,7 @@
     e.preventDefault();
     openSearch(e.target.querySelector("input").value);
   });
-  // Mit Host-Suche (Adressleiste, TV-Suche) braucht die Seite kein eigenes Feld.
+  // With host search (address bar, TV search) the page needs no field of its own.
   if (hosted && caps.indexOf("search") >= 0) {
     window.mhub.setSearch({ placeholder: "ARD Mediathek durchsuchen", onQuery: openSearch });
     $("search").style.display = "none";
@@ -255,7 +301,14 @@
       if (res.nextCursor) {
         const more = document.createElement("button");
         more.type = "button"; more.className = "more"; more.textContent = "Mehr laden";
-        more.addEventListener("click", () => { more.disabled = true; load(res.nextCursor); });
+        more.addEventListener("click", async () => {
+          // The button vanishes under the focus: continue on the first freshly
+          // loaded card, not at the top of the page.
+          more.disabled = true;
+          const n = grid.children.length;
+          await load(res.nextCursor);
+          if (grid.children[n]) grid.children[n].focus();
+        });
         el.appendChild(more);
       }
     };
@@ -304,14 +357,33 @@
   };
 
   // ------------------------------------------------------------- player --
-  // HLS läuft über hls.js, wo es MSE gibt; nur Safari (iOS) spielt es nativ.
-  // canPlayType taugt dafür nicht: Chromium sagt "maybe" und kann es nicht.
-  // In einer mHub-App geht die URL durch mhub.openStream: der eine Weg,
-  // externe Medien zu starten. ARD-Streams brauchen keine Header, also kommt
-  // die URL unverändert zurück und nichts fragt nach.
+  // HLS plays through hls.js wherever MSE exists; only Safari (iOS) plays it
+  // natively. canPlayType is no guide: Chromium says "maybe" and cannot.
+  // In an mHub app the url goes through mhub.openStream, the one way to
+  // start external media. ARD streams need no headers, so it comes back as is.
   const player = $("player");
   const video = player.querySelector("video");
-  let hls = null, stream = null, saveTimer = null;
+  let hls = null, stream = null, saveTimer = null, lastFocus = null;
+
+  // The player on a remote: left/right seek, OK/Play toggles pause, up
+  // reaches the bar (subtitles, close), down returns to seeking. Back/Escape
+  // closes (mhubback, or the Escape branch above).
+  const playerKeys = (e) => {
+    const onBar = e.target instanceof Element && e.target.closest(".bar");
+    if (e.key === "ArrowUp") {
+      (subsButton.classList.contains("has") ? subsButton : player.querySelector(".close")).focus();
+    } else if (e.key === "ArrowDown") {
+      player.focus();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      if (onBar) { e.preventDefault(); return move(e.key); }
+      if (video.duration) video.currentTime =
+        Math.max(0, Math.min(video.duration - 0.5, video.currentTime + (e.key === "ArrowRight" ? 10 : -10)));
+    } else if (e.key === "Enter" || e.key === " " || /^MediaPlay/.test(e.key) || e.key === "MediaPause") {
+      if (onBar) return; // the focused bar button clicks natively
+      if (video.paused) video.play().catch(() => {}); else video.pause();
+    } else return;
+    e.preventDefault();
+  };
   const loadHlsJs = () => new Promise((res, rej) => {
     if (window.Hls) return res();
     const s = document.createElement("script");
@@ -326,6 +398,10 @@
       stream = hosted ? await window.mhub.openStream({ url: src.url }) : { url: src.url };
     } catch (e) { play.textContent = "Stream konnte nicht gestartet werden"; return; }
     player.classList.add("open"); player.open = true;
+    // Keys go to the player at once (seek/pause); closing returns the focus
+    // to where playback started.
+    lastFocus = document.activeElement;
+    player.focus();
     if (hosted) window.mhub.setImmersive(true);
     const key = "pos:" + it.id;
     const resume = Number(await store.get(key)) || 0;
@@ -341,12 +417,10 @@
     addTracks(it.id);
     saveTimer = setInterval(() => { if (!video.paused) store.set(key, String(Math.floor(video.currentTime))); }, 5000);
   };
-  // Untertitel kommen aus dem subtitle-Resource des Addons. Der Text wird
-  // selbst geladen und als Blob angehängt: so braucht das Video kein
-  // crossorigin, und der Weg ist derselbe, ob der Host den Stream proxyt oder
-  // nicht. Geschaltet wird über einen eigenen Knopf, nicht über das native
-  // Menü des Videos: das ist auf jedem Gerät anders und übernimmt teils die
-  // Seitenfarben nur halb. Die Wahl bleibt gespeichert.
+  // Subtitles come from the addon's subtitle resource, fetched here and
+  // attached as a blob: the video needs no crossorigin, proxied stream or not.
+  // Switched by an own button, not the video's native menu, which differs
+  // per device. The choice is remembered.
   const NAMES = { de: "Deutsch", en: "English" };
   const subsButton = player.querySelector(".subs");
   const note = (text) => {
@@ -367,7 +441,7 @@
     for (const sub of await subtitles(id)) {
       if (sub.format !== "vtt" || stream === null) continue;
       try {
-        const res = await (hosted ? window.mhub.fetch(sub.url) : fetch(sub.url));
+        const res = await window.mhub.fetch(sub.url);
         if (!res.ok || stream === null) continue;
         const track = document.createElement("track");
         track.kind = "subtitles";
@@ -393,6 +467,8 @@
     stream = null;
     player.classList.remove("open"); player.open = false;
     if (hosted) window.mhub.setImmersive(false);
+    if (lastFocus && lastFocus.isConnected) lastFocus.focus();
+    lastFocus = null;
     claim();
   };
   player.querySelector(".close").addEventListener("click", () => hosted ? closePlayer() : history.back());
